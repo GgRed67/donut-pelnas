@@ -61,7 +61,7 @@ final class Hud {
 
         g.fill(0, 0, WIDTH, height, background(t));
         g.fill(0, 0, WIDTH, 2, accent(t));
-        g.text(font, "ŠIANDIEN", 5, 6, accent(t), true);
+        g.text(font, "ŠIANDIEN v2.1", 5, 6, accent(t), true);
         right(g, font, "Bal: " + (t.hasBalance() ? Tracker.format(t.balance()) : "/bal"), WIDTH - 5, 6, GRAY);
 
         g.pose().pushMatrix();
