@@ -60,6 +60,9 @@ public final class Tracker {
     private static final Pattern I_BOUGHT = line("You bought (.+?) for " + AMOUNT);
     private static final Pattern I_LISTED = line("You listed (.+?) for " + AMOUNT + TAX);
     private static final Pattern BALANCE = line("You have " + AMOUNT);
+    private static final Pattern AWAY_AUCTION = line("You earned " + AMOUNT + " from auction while you were away");
+    // Atskira eilutė, pvz. "$ 4.2K": pajamos iš /sell.
+    private static final Pattern SELL_LINE = line("\\+?" + AMOUNT);
 
     private static Pattern line(String regex) {
         return Pattern.compile(regex + END);
@@ -136,6 +139,10 @@ public final class Tracker {
                 long tax = parse(m.group(3));
                 add(-tax, tax, "Mokestis už " + m.group(1));
             }
+        } else if ((m = AWAY_AUCTION.matcher(text)).matches()) {
+            add(parse(m.group(1)), 0, "Aukcionas, kol nebuvai");
+        } else if ((m = SELL_LINE.matcher(text)).matches()) {
+            add(parse(m.group(1)), 0, "Pardavimas (/sell)");
         } else if ((m = BALANCE.matcher(text)).matches()) {
             setBalance(parse(m.group(1)));
         } else {
