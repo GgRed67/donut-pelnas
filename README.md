@@ -1,4 +1,4 @@
-# Donut Pelnas 2.0 (Fabric, Minecraft 26.2 ir 26.3)
+# Donut Pelnas 2.3 (Fabric, Minecraft 26.2 ir 26.3)
 
 DonutSMP dienos pelnas ekrane, istorija ir kalendorius. Meniu atidaromas komanda /pelnas.
 
@@ -10,7 +10,8 @@ DonutSMP dienos pelnas ekrane, istorija ir kalendorius. Meniu atidaromas komanda
    (`...+26.2.jar` arba `...+26.3.jar`).
 
 ## Komandos
-- `/pelnas` - meniu (lentelė, nustatymai, istorija, kalendorius)
+- `/pelnas` - meniu (dienos pelnas ir istorija)
+- `/pelnas hud` - įjungia / išjungia lentelę
 - `/pelnas pridek 2M` / `/pelnas atimk 500K` - įrašyti ranka
 - `/pelnas zinutes` - parodo su $ susijusias žinutes, kurių modas neatpažino
 - `/bal` - parašius vieną kartą, modas sužino balansą ir toliau jį skaičiuoja pats
