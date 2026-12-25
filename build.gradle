@@ -1,23 +1,38 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version "${loom_version}"
+    id 'net.fabricmc.fabric-loom' version "${loom_version}" apply false
 }
 
-dependencies {
-    minecraft "com.mojang:minecraft:${project.minecraft_version}"
-    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
-    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-}
+subprojects {
+    apply plugin: 'net.fabricmc.fabric-loom'
 
-processResources {
-    def version = project.version
-    inputs.property "version", version
+    def mc = project.property('minecraft_version')
+    version = "${rootProject.property('mod_version')}+${mc}"
+    base.archivesName = 'donut-pelnas'
 
-    filesMatching("fabric.mod.json") {
-        expand "version": version
+    dependencies {
+        minecraft "com.mojang:minecraft:${mc}"
+        implementation "net.fabricmc:fabric-loader:${project.property('loader_version')}"
+        implementation "net.fabricmc.fabric-api:fabric-api:${project.property('fabric_api_version')}"
     }
-}
 
-tasks.withType(JavaCompile).configureEach {
-    options.release = 25
-    options.encoding = 'UTF-8'
+    sourceSets.main.java.srcDirs = [rootProject.file('src/main/java')]
+    sourceSets.main.resources.srcDirs = [rootProject.file('src/main/resources')]
+
+    tasks.named('processResources') {
+        def props = [version: project.version.toString(), minecraft: mc.toString()]
+        inputs.properties(props)
+        filesMatching('fabric.mod.json') {
+            expand props
+        }
+    }
+
+    tasks.withType(JavaCompile).configureEach {
+        options.release = 25
+        options.encoding = 'UTF-8'
+    }
+
+    // Abu .jar failai atsiduria viename aplanke: build/libs
+    tasks.named('jar') {
+        destinationDirectory = rootProject.layout.buildDirectory.dir('libs')
+    }
 }

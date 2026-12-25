@@ -10,3 +10,8 @@ pluginManagement {
 }
 
 rootProject.name = 'donut-pelnas'
+
+// Tas pats kodas sukompiliuojamas dviem Minecraft versijoms.
+include 'mc26_2', 'mc26_3'
+project(':mc26_2').projectDir = file('versions/26.2')
+project(':mc26_3').projectDir = file('versions/26.3')

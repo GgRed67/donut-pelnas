@@ -9,94 +9,252 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Skaito mokėjimų žinutes ir saugo dienos sumas. Sumos laikomos centais. */
+/** Skaito DonutSMP žinutes, saugo operacijas ir nustatymus. Sumos laikomos centais. */
 public final class Tracker {
-    // Žaidėjo vardas; Bedrock vardai prasideda tašku.
+    /** amount: teigiamas = gauta, neigiamas = išleista (mokestis jau įskaičiuotas). */
+    public record Entry(long time, long amount, long tax, String label) {
+        public LocalDate date() {
+            return at().toLocalDate();
+        }
+
+        public LocalDateTime at() {
+            return LocalDateTime.ofInstant(Instant.ofEpochMilli(time), ZoneId.systemDefault());
+        }
+    }
+
+    public record Totals(long in, long out) {
+        public long net() {
+            return in - out;
+        }
+    }
+
     private static final String NAME = "\\.?[A-Za-z0-9_]{1,20}";
-    private static final String AMOUNT = "\\$\\s?([0-9][0-9,]*(?:\\.[0-9]+)?\\s?[KMBTkmbt]?)";
+    private static final String NUMBER = "[0-9][0-9,]*(?:\\.[0-9]+)?\\s?[KMBTkmbt]?";
+    private static final String AMOUNT = "\\$\\s?(" + NUMBER + ")";
+    private static final String TAX = "(?: \\(\\+\\s?" + AMOUNT + " tax\\))?";
     private static final String END = "[.!]?";
 
-    // Visa eilutė turi sutapti, todėl kito žaidėjo chate parašytas tekstas neįskaitomas.
-    private static final Pattern RECEIVED = Pattern.compile(NAME + " (?:has )?paid you " + AMOUNT + END);
-    private static final Pattern RECEIVED_BY = Pattern.compile("You were paid " + AMOUNT + " by " + NAME + END);
-    private static final Pattern RECEIVED_AWAY = Pattern.compile("You were paid " + AMOUNT + " while you were away" + END);
-    private static final Pattern SENT = Pattern.compile(
-            "You (?:have )?paid " + NAME + " " + AMOUNT + "(?: \\(\\+\\s?" + AMOUNT + " tax\\))?" + END);
+    // Visa eilutė turi sutapti, todėl žaidėjo chate parašytas tekstas neįskaitomas.
+    private static final Pattern PAID_ME = line("(" + NAME + ") (?:has )?paid you " + AMOUNT);
+    private static final Pattern PAID_BY = line("You were paid " + AMOUNT + " by (" + NAME + ")");
+    private static final Pattern PAID_AWAY = line("You were paid " + AMOUNT + " while you were away");
+    private static final Pattern I_PAID = line("You (?:have )?paid (" + NAME + ") " + AMOUNT + TAX);
+    private static final Pattern SOLD_AH = line("(" + NAME + ") bought your (.+?) for " + AMOUNT);
+    private static final Pattern SOLD_MANY = line("(" + NAME + ") sold multiple items for " + AMOUNT);
+    private static final Pattern I_SOLD = line("You sold (.+?) for " + AMOUNT);
+    private static final Pattern I_BOUGHT = line("You bought (.+?) for " + AMOUNT);
+    private static final Pattern I_LISTED = line("You listed (.+?) for " + AMOUNT + TAX);
+    private static final Pattern BALANCE = line("You have " + AMOUNT);
 
-    private final Path file;
-    private final Supplier<LocalDate> today;
-    private final Properties data = new Properties();
+    private static Pattern line(String regex) {
+        return Pattern.compile(regex + END);
+    }
 
-    public Tracker(Path file, Supplier<LocalDate> today) {
-        this.file = file;
-        this.today = today;
-        if (Files.exists(file)) {
-            try (Reader in = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-                data.load(in);
-            } catch (IOException | IllegalArgumentException e) {
-                System.err.println("[DonutPelnas] Nepavyko perskaityti " + file + ": " + e);
+    private final Path settingsFile;
+    private final Path logFile;
+    private final Supplier<LocalDateTime> clock;
+    private final Properties settings = new Properties();
+    private final List<Entry> entries = new ArrayList<>();
+    private final Deque<String> unknown = new ArrayDeque<>();
+
+    public Tracker(Path folder, Supplier<LocalDateTime> clock) {
+        this.settingsFile = folder.resolve("donutpelnas.properties");
+        this.logFile = folder.resolve("donutpelnas-istorija.tsv");
+        this.clock = clock;
+        try {
+            if (Files.exists(settingsFile)) {
+                try (Reader in = Files.newBufferedReader(settingsFile, StandardCharsets.UTF_8)) {
+                    settings.load(in);
+                }
             }
+            if (Files.exists(logFile)) {
+                for (String row : Files.readAllLines(logFile, StandardCharsets.UTF_8)) {
+                    String[] p = row.split("\t", 4);
+                    if (p.length != 4) continue;
+                    try {
+                        entries.add(new Entry(Long.parseLong(p[0]), Long.parseLong(p[1]), Long.parseLong(p[2]), p[3]));
+                    } catch (NumberFormatException ignored) {
+                        // Sugadinta eilutė praleidžiama.
+                    }
+                }
+            }
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("[DonutPelnas] Nepavyko perskaityti duomenų: " + e);
         }
     }
 
-    /** Grąžina true, jei žinutė buvo mokėjimas ir buvo įskaityta. */
-    public boolean onMessage(String message) {
+    /** Grąžina true, jei žinutė atpažinta. */
+    public boolean onMessage(String message, String myName) {
         String text = message.replaceAll("§.", "").strip();
+        if (!text.contains("$")) return false;
+        try {
+            return read(text, myName);
+        } catch (ArithmeticException | NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private boolean read(String text, String myName) {
         Matcher m;
-        if ((m = RECEIVED.matcher(text)).matches()
-                || (m = RECEIVED_BY.matcher(text)).matches()
-                || (m = RECEIVED_AWAY.matcher(text)).matches()) {
-            add(parse(m.group(1)));
-            return true;
+        if ((m = PAID_ME.matcher(text)).matches()) {
+            add(parse(m.group(2)), 0, "Gavai iš " + m.group(1));
+        } else if ((m = PAID_BY.matcher(text)).matches()) {
+            add(parse(m.group(1)), 0, "Gavai iš " + m.group(2));
+        } else if ((m = PAID_AWAY.matcher(text)).matches()) {
+            add(parse(m.group(1)), 0, "Gauta, kol nebuvai");
+        } else if ((m = I_PAID.matcher(text)).matches()) {
+            long tax = m.group(3) == null ? 0 : parse(m.group(3));
+            add(-(parse(m.group(2)) + tax), tax, "Pervedei " + m.group(1));
+        } else if ((m = SOLD_AH.matcher(text)).matches()) {
+            add(parse(m.group(3)), 0, m.group(1) + " nupirko " + m.group(2));
+        } else if ((m = SOLD_MANY.matcher(text)).matches()) {
+            // Įskaitom tik savo pardavimą.
+            if (!m.group(1).equalsIgnoreCase(myName)) return false;
+            add(parse(m.group(2)), 0, "Pardavei daiktus");
+        } else if ((m = I_SOLD.matcher(text)).matches()) {
+            add(parse(m.group(2)), 0, "Pardavei " + m.group(1));
+        } else if ((m = I_BOUGHT.matcher(text)).matches()) {
+            add(-parse(m.group(2)), 0, "Pirkai " + m.group(1));
+        } else if ((m = I_LISTED.matcher(text)).matches()) {
+            // Įdėjus į /ah pinigai nenueina, tik mokestis.
+            if (m.group(3) != null) {
+                long tax = parse(m.group(3));
+                add(-tax, tax, "Mokestis už " + m.group(1));
+            }
+        } else if ((m = BALANCE.matcher(text)).matches()) {
+            setBalance(parse(m.group(1)));
+        } else {
+            unknown.addFirst(text);
+            while (unknown.size() > 8) unknown.removeLast();
+            return false;
         }
-        if ((m = SENT.matcher(text)).matches()) {
-            long total = parse(m.group(1));
-            if (m.group(2) != null) total += parse(m.group(2));
-            add(-total);
-            return true;
+        return true;
+    }
+
+    public void add(long amount, long tax, String label) {
+        long time = clock.get().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        Entry entry = new Entry(time, amount, tax, label.replace('\t', ' ').replace('\n', ' '));
+        entries.add(entry);
+        if (hasBalance()) setBalance(balance() + amount);
+        try {
+            Files.createDirectories(logFile.getParent());
+            Files.writeString(logFile, row(entry), StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            System.err.println("[DonutPelnas] Nepavyko išsaugoti: " + e);
         }
-        return false;
-    }
-
-    /** Teigiama suma eina į "gauta", neigiama į "prarasta". */
-    public void add(long cents) {
-        String key = today.get() + (cents >= 0 ? ".gauta" : ".prarasta");
-        data.setProperty(key, Long.toString(read(key) + Math.abs(cents)));
-        save();
-    }
-
-    public long gained(LocalDate day) {
-        return read(day + ".gauta");
-    }
-
-    public long lost(LocalDate day) {
-        return read(day + ".prarasta");
-    }
-
-    public LocalDate today() {
-        return today.get();
     }
 
     public void resetToday() {
-        data.remove(today.get() + ".gauta");
-        data.remove(today.get() + ".prarasta");
-        save();
+        LocalDate today = today();
+        entries.removeIf(e -> e.date().equals(today));
+        StringBuilder out = new StringBuilder();
+        for (Entry e : entries) out.append(row(e));
+        try {
+            Files.createDirectories(logFile.getParent());
+            Files.writeString(logFile, out.toString(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            System.err.println("[DonutPelnas] Nepavyko išsaugoti: " + e);
+        }
     }
 
-    public String setting(String key, String fallback) {
-        return data.getProperty(key, fallback);
+    private static String row(Entry e) {
+        return e.time() + "\t" + e.amount() + "\t" + e.tax() + "\t" + e.label() + "\n";
+    }
+
+    public LocalDate today() {
+        return clock.get().toLocalDate();
+    }
+
+    public List<Entry> entries() {
+        return entries;
+    }
+
+    public List<String> unknownMessages() {
+        return new ArrayList<>(unknown);
+    }
+
+    /** Sumos nuo "from" iki "to" imtinai. */
+    public Totals totals(LocalDate from, LocalDate to) {
+        long in = 0, out = 0;
+        for (Entry e : entries) {
+            LocalDate d = e.date();
+            if (d.isBefore(from) || d.isAfter(to)) continue;
+            if (e.amount() >= 0) in += e.amount();
+            else out -= e.amount();
+        }
+        return new Totals(in, out);
+    }
+
+    /** Šiandienos pelno eiga grafikui; pirmas taškas visada 0. */
+    public List<Long> todayCurve() {
+        LocalDate today = today();
+        List<Long> points = new ArrayList<>();
+        long sum = 0;
+        points.add(sum);
+        for (Entry e : entries) {
+            if (!e.date().equals(today)) continue;
+            sum += e.amount();
+            points.add(sum);
+        }
+        return points;
+    }
+
+    public boolean hasBalance() {
+        return settings.getProperty("balansas") != null;
+    }
+
+    public long balance() {
+        return number("balansas", 0);
+    }
+
+    public void setBalance(long cents) {
+        set("balansas", Long.toString(cents));
+    }
+
+    public long number(String key, long fallback) {
+        try {
+            return Long.parseLong(settings.getProperty(key, Long.toString(fallback)));
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    public boolean flag(String key, boolean fallback) {
+        return Boolean.parseBoolean(settings.getProperty(key, Boolean.toString(fallback)));
     }
 
     public void set(String key, String value) {
-        data.setProperty(key, value);
-        save();
+        settings.setProperty(key, value);
+        try {
+            Files.createDirectories(settingsFile.getParent());
+            Path tmp = settingsFile.resolveSibling(settingsFile.getFileName() + ".tmp");
+            try (Writer out = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
+                settings.store(out, "Donut Pelnas");
+            }
+            Files.move(tmp, settingsFile, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            System.err.println("[DonutPelnas] Nepavyko išsaugoti: " + e);
+        }
+    }
+
+    public static boolean isAmount(String raw) {
+        return raw.strip().matches("\\$?[0-9][0-9,]{0,14}(\\.[0-9]{1,3})?[KMBTkmbt]?");
     }
 
     /** "1,500", "250.50", "7.4M" -> centai. */
@@ -132,26 +290,5 @@ public final class Tracker {
 
     public static String signed(long cents) {
         return (cents > 0 ? "+" : cents < 0 ? "-" : "") + format(cents);
-    }
-
-    private long read(String key) {
-        try {
-            return Long.parseLong(data.getProperty(key, "0"));
-        } catch (NumberFormatException e) {
-            return 0;
-        }
-    }
-
-    private void save() {
-        try {
-            Files.createDirectories(file.getParent());
-            Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-            try (Writer out = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
-                data.store(out, "Donut Pelnas");
-            }
-            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
-            System.err.println("[DonutPelnas] Nepavyko išsaugoti " + file + ": " + e);
-        }
     }
 }

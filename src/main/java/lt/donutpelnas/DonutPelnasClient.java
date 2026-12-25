@@ -5,66 +5,60 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
+import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.fabricmc.loader.api.FabricLoader;
-import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
-import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class DonutPelnasClient implements ClientModInitializer {
-    private static final int WHITE = 0xFFFFFFFF;
-    private static final int GREEN = 0xFF55FF55;
-    private static final int RED = 0xFFFF5555;
-    private static final int GOLD = 0xFFFFAA00;
+    static final long DEFAULT_LIMIT = 100_000_000L * 100;
+    private static final Pattern PAY = Pattern.compile("(?i)pay (\\S+) (\\S+)\\s*");
 
     private Tracker tracker;
+    private boolean openMenu;
+    private String pendingPay = "";
+    private long pendingUntil;
 
     @Override
     public void onInitializeClient() {
-        tracker = new Tracker(FabricLoader.getInstance().getConfigDir().resolve("donutpelnas.properties"),
-                LocalDate::now);
+        tracker = new Tracker(FabricLoader.getInstance().getConfigDir(), LocalDateTime::now);
 
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> onMessage(message, overlay));
-        // Jei kitas modas paslepia mokėjimo žinutę, vis tiek ją suskaičiuojam.
+        // Jei kitas modas paslepia žinutę, vis tiek ją suskaičiuojam.
         ClientReceiveMessageEvents.GAME_CANCELED.register((message, overlay) -> onMessage(message, overlay));
 
+        ClientSendMessageEvents.ALLOW_COMMAND.register(command -> allow(command));
+
         HudElementRegistry.attachElementBefore(VanillaHudElements.CHAT,
-                Identifier.fromNamespaceAndPath("donutpelnas", "hud"), this::draw);
+                Identifier.fromNamespaceAndPath("donutpelnas", "hud"), (graphics, delta) -> {
+                    if (tracker.flag("hud", true) && onDonut()) Hud.draw(graphics, tracker);
+                });
+
+        // Meniu atidaromas kitame tike, kai chato langas jau uždarytas.
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (openMenu) {
+                openMenu = false;
+                client.gui.setScreen(new MenuScreen(tracker));
+            }
+        });
 
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> dispatcher.register(
                 ClientCommands.literal("pelnas")
                         .executes(c -> {
-                            LocalDate day = tracker.today();
-                            return say(c.getSource(), "Šiandien: " + summary(day));
-                        })
-                        .then(ClientCommands.literal("hud").executes(c -> {
-                            boolean show = !hudOn();
-                            tracker.set("hud", Boolean.toString(show));
-                            return say(c.getSource(), show ? "Lentelė įjungta." : "Lentelė išjungta.");
-                        }))
-                        .then(ClientCommands.literal("kampas").executes(c -> {
-                            tracker.set("kampas", Integer.toString((corner() + 1) % 4));
-                            return say(c.getSource(), "Lentelė perkelta.");
-                        }))
-                        .then(ClientCommands.literal("reset").executes(c -> {
-                            tracker.resetToday();
-                            return say(c.getSource(), "Šios dienos skaičiai išvalyti.");
-                        }))
-                        .then(ClientCommands.literal("istorija").executes(c -> {
-                            for (int i = 0; i < 7; i++) {
-                                LocalDate day = tracker.today().minusDays(i);
-                                say(c.getSource(), day + ": " + summary(day));
-                            }
+                            openMenu = true;
                             return 1;
-                        }))
+                        })
                         .then(ClientCommands.literal("pridek")
                                 .then(ClientCommands.argument("suma", StringArgumentType.word())
                                         .executes(c -> manual(c.getSource(),
@@ -73,13 +67,45 @@ public final class DonutPelnasClient implements ClientModInitializer {
                                 .then(ClientCommands.argument("suma", StringArgumentType.word())
                                         .executes(c -> manual(c.getSource(),
                                                 StringArgumentType.getString(c, "suma"), -1))))
+                        .then(ClientCommands.literal("zinutes").executes(c -> {
+                            var list = tracker.unknownMessages();
+                            if (list.isEmpty()) return say(c.getSource(), "Neatpažintų žinučių su $ nebuvo.");
+                            for (String line : list) say(c.getSource(), "Neatpažinta: " + line);
+                            return 1;
+                        }))
         ));
     }
 
     private void onMessage(Component message, boolean overlay) {
-        if (!overlay && onDonut()) {
-            tracker.onMessage(message.getString());
+        if (overlay || !onDonut()) return;
+        var player = Minecraft.getInstance().player;
+        tracker.onMessage(message.getString(), player == null ? "" : player.getGameProfile().name());
+    }
+
+    /** Didelį /pay reikia parašyti du kartus per 10 sekundžių. */
+    private boolean allow(String command) {
+        Matcher m = PAY.matcher(command);
+        if (!tracker.flag("tikrinti", true) || !onDonut() || !m.matches() || !Tracker.isAmount(m.group(2))) return true;
+        long amount;
+        try {
+            amount = Tracker.parse(m.group(2));
+        } catch (ArithmeticException e) {
+            return true;
         }
+        if (amount < tracker.number("riba", DEFAULT_LIMIT)) return true;
+        String key = command.strip().toLowerCase(Locale.ROOT);
+        if (key.equals(pendingPay) && System.currentTimeMillis() < pendingUntil) {
+            pendingPay = "";
+            return true;
+        }
+        pendingPay = key;
+        pendingUntil = System.currentTimeMillis() + 10_000;
+        var player = Minecraft.getInstance().player;
+        if (player != null) {
+            player.sendSystemMessage(Component.literal("[Pelnas] Pervedi " + Tracker.format(amount) + " žaidėjui "
+                    + m.group(1) + ". Jei tikrai, per 10 s parašyk tą pačią komandą dar kartą."));
+        }
+        return false;
     }
 
     private static boolean onDonut() {
@@ -88,69 +114,18 @@ public final class DonutPelnasClient implements ClientModInitializer {
     }
 
     private int manual(FabricClientCommandSource source, String raw, int sign) {
-        if (!raw.matches("[0-9][0-9,]{0,14}(\\.[0-9]{1,3})?[KMBTkmbt]?")) {
-            return say(source, "Neteisinga suma. Pavyzdys: 500, 10K, 2.5M");
-        }
+        if (!Tracker.isAmount(raw)) return say(source, "Neteisinga suma. Pavyzdys: 500, 10K, 2.5M");
         try {
-            tracker.add(sign * Tracker.parse(raw));
+            tracker.add(sign * Tracker.parse(raw), 0, "Pridėta ranka");
         } catch (ArithmeticException e) {
             return say(source, "Suma per didelė.");
         }
-        return say(source, "Šiandien: " + summary(tracker.today()));
-    }
-
-    private String summary(LocalDate day) {
-        long gained = tracker.gained(day);
-        long lost = tracker.lost(day);
-        return "gauta " + Tracker.format(gained) + ", prarasta " + Tracker.format(lost)
-                + ", iš viso " + Tracker.signed(gained - lost);
+        long net = tracker.totals(tracker.today(), tracker.today()).net();
+        return say(source, "Šiandien: " + Tracker.signed(net));
     }
 
     private static int say(FabricClientCommandSource source, String text) {
         source.sendFeedback(Component.literal("[Pelnas] " + text));
         return 1;
-    }
-
-    private boolean hudOn() {
-        return Boolean.parseBoolean(tracker.setting("hud", "true"));
-    }
-
-    /** 0 = viršus kairėje, 1 = viršus dešinėje, 2 = apačia dešinėje, 3 = apačia kairėje. */
-    private int corner() {
-        try {
-            return Math.floorMod(Integer.parseInt(tracker.setting("kampas", "0")), 4);
-        } catch (NumberFormatException e) {
-            return 0;
-        }
-    }
-
-    private void draw(GuiGraphicsExtractor graphics, DeltaTracker delta) {
-        if (!hudOn() || !onDonut()) return;
-
-        long gained = tracker.gained(tracker.today());
-        long lost = tracker.lost(tracker.today());
-        long net = gained - lost;
-        String[] lines = {
-                "ŠIANDIEN",
-                "Gauta: +" + Tracker.format(gained),
-                "Prarasta: -" + Tracker.format(lost),
-                "Iš viso: " + Tracker.signed(net)
-        };
-        int[] colors = {GOLD, GREEN, RED, net > 0 ? GREEN : net < 0 ? RED : WHITE};
-
-        var font = Minecraft.getInstance().font;
-        int width = 0;
-        for (String line : lines) width = Math.max(width, font.width(line));
-        width += 8;
-        int height = lines.length * 10 + 6;
-
-        int corner = corner();
-        int x = corner == 1 || corner == 2 ? graphics.guiWidth() - width - 4 : 4;
-        int y = corner >= 2 ? graphics.guiHeight() - height - 4 : 4;
-
-        graphics.fill(x, y, x + width, y + height, 0x90000000);
-        for (int i = 0; i < lines.length; i++) {
-            graphics.text(font, lines[i], x + 4, y + 4 + i * 10, colors[i], true);
-        }
     }
 }
